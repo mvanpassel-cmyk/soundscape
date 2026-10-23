@@ -538,6 +538,7 @@ document.getElementById('rb').addEventListener('click',function(){
 });
 
 document.getElementById('sb').addEventListener('click',function(){
+  try{if(navigator.audioSession)navigator.audioSession.type='playback';}catch(e){}
   ac=new AC();
   var buf=ac.createBuffer(1,1,ac.sampleRate);
   var src=ac.createBufferSource();src.buffer=buf;src.connect(ac.destination);src.start(0);
