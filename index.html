@@ -35,6 +35,14 @@ canvas{display:block;width:100%;height:100%;}
 #rb.rec{background:#e03030;animation:pulse 1.2s infinite;}
 @keyframes pulse{50%{opacity:.45}}
 #rt{bottom:9px;right:31px;}
+#pp{position:absolute;bottom:7px;left:50%;transform:translateX(-50%);width:30px;height:30px;border-radius:50%;border:1px solid var(--line);background:var(--bg);display:none;align-items:center;justify-content:center;cursor:pointer;z-index:5;}
+#pp:hover{border-color:#a9a59e;}
+#pp svg{width:11px;height:11px;fill:var(--ink);}
+#pp .i-play{display:none;}
+#pp.paused .i-play{display:block;}#pp.paused .i-pause{display:none;}
+#paused{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:9px;letter-spacing:5px;color:var(--bg);text-transform:uppercase;pointer-events:none;opacity:0;transition:opacity .4s;z-index:4;}
+#paused.on{opacity:.85;}
+#bPlay{flex:2 1 auto;}
 #ui{display:none;flex-direction:column;align-items:stretch;gap:12px;width:min(400px,100%);opacity:0;transition:opacity .9s ease;}
 #ui.show{opacity:1;}
 .sec{border:1px solid var(--line);background:var(--panel);padding:10px 12px 11px;}
@@ -76,6 +84,8 @@ input[type=range]::-moz-range-thumb{width:9px;height:14px;background:var(--ink);
   <div class="corner" id="lay"></div>
   <div id="rb" title="record"></div>
   <div class="corner" id="rt"></div>
+  <div id="pp" title="pause / play (p)"><svg class="i-pause" viewBox="0 0 10 10"><rect x="1.5" y="1" width="2.6" height="8"/><rect x="5.9" y="1" width="2.6" height="8"/></svg><svg class="i-play" viewBox="0 0 10 10"><path d="M2 1l7 4-7 4z"/></svg></div>
+  <div id="paused">paused</div>
 </div>
 
 <div id="ui">
@@ -120,17 +130,18 @@ input[type=range]::-moz-range-thumb{width:9px;height:14px;background:var(--ink);
   </div>
 
   <div class="btns">
-    <div class="btn" id="bPlay">stop</div>
+    <div class="btn" id="bPlay">&#10074;&#10074; pause<kbd>p</kbd></div>
     <div class="btn" id="bMode">mode: gen</div>
     <div class="btn" id="bScale">pentatonic</div>
     <div class="btn" id="bTex">sine</div>
     <div class="btn" id="bChord">chord: off</div>
   </div>
-  <div id="hint">space=mode · tab=scale · t=texture · c=chord · a–l=keys<br>q wind · w drops · e bells · r pulse · y grain · ● record</div>
+  <div id="hint">p=pause · space=mode · tab=scale · t=texture · c=chord · a–l=keys<br>q wind · w drops · e bells · r pulse · y grain · ● record</div>
 </div>
 
 <script>
 var AC=window.AudioContext||window.webkitAudioContext;
+var paused=false,outG,pauseTmr=null;
 var ac,masterGain,layerBus,reverbNode,reverbGain,delayNode,delayGain,dlyFb,eqBass,eqTreble,lp,wobDelay,wobLfoG,wobWet,an;
 var genPlaying=false,mode='gen',si=0,ti=0,chordOn=false;
 var timers={};
@@ -221,7 +232,8 @@ function buildGraph(){
   wobOut.connect(reverbNode);wobOut.connect(delayNode);wobOut.connect(comp);
   reverbNode.connect(reverbGain);reverbGain.connect(comp);
   delayGain.connect(comp);
-  comp.connect(an);
+  outG=ac.createGain();outG.gain.value=1;
+  comp.connect(outG);outG.connect(an);
   an.connect(ac.destination);
 }
 
@@ -395,11 +407,39 @@ function startPulse(){
     timers.pulse=setTimeout(tick,60000/pulseBpm()*swing);
   })();
 }
+/* ---------- pause / play: everything goes quiet at once, and picks up where it was ---------- */
+function setPaused(p){
+  if(!ac||p===paused)return;
+  paused=p;
+  var now=ac.currentTime;
+  clearTimeout(pauseTmr);
+  outG.gain.cancelScheduledValues(now);outG.gain.setValueAtTime(outG.gain.value,now);
+  if(p){
+    outG.gain.linearRampToValueAtTime(0,now+0.35);
+    stopGen();
+    Object.keys(keyNodes).forEach(function(k){var kn=keyNodes[k];kn.oscs.forEach(function(o){try{o.stop(now+0.4);}catch(e){}});delete keyNodes[k];});
+    pauseTmr=setTimeout(function(){if(paused)ac.suspend();},400);   // freeze tails, reverb and delay too
+  }else{
+    ac.resume().then(function(){
+      var t=ac.currentTime;outG.gain.cancelScheduledValues(t);outG.gain.setValueAtTime(0,t);outG.gain.linearRampToValueAtTime(1,t+0.6);
+    });
+    if(mode==='gen'&&!genPlaying)startGen();
+  }
+  syncPause();
+}
+function syncPause(){
+  document.getElementById('pp').classList.toggle('paused',paused);
+  document.getElementById('paused').classList.toggle('on',paused);
+  document.getElementById('bPlay').innerHTML=(paused?'&#9654; play':'&#10074;&#10074; pause')+'<kbd>p</kbd>';
+  document.getElementById('bPlay').classList.toggle('on',paused);
+  if('mediaSession' in navigator){try{navigator.mediaSession.playbackState=paused?'paused':'playing';}catch(e){}}
+}
 function setMode(m){
   mode=m;
   document.getElementById('bMode').textContent='mode: '+m;
   document.getElementById('ml').textContent=m;
-  if(m==='gen'){startGen();document.getElementById('bPlay').textContent='stop';}else stopGen();
+  if(paused)setPaused(false);
+  if(m==='gen'){if(!genPlaying)startGen();}else stopGen();
 }
 function applyTone(){
   if(eqTreble)eqTreble.gain.value=-4+tp.treble*2;
@@ -465,10 +505,8 @@ function bumpTone(p,d){
 document.getElementById('layers').addEventListener('click',function(e){
   var el=e.target.closest('[data-l]');if(el)toggleLayer(el.getAttribute('data-l'));
 });
-document.getElementById('bPlay').addEventListener('click',function(){
-  if(genPlaying){stopGen();this.textContent='play';}
-  else{if(mode!=='gen')setMode('gen');else startGen();this.textContent='stop';}
-});
+document.getElementById('bPlay').addEventListener('click',function(){setPaused(!paused);});
+document.getElementById('pp').addEventListener('click',function(){setPaused(!paused);});
 document.getElementById('bMode').addEventListener('click',function(){setMode(mode==='gen'?'synth':'gen');});
 document.getElementById('bScale').addEventListener('click',function(){setScale((si+1)%SCALES.length);});
 document.getElementById('bTex').addEventListener('click',function(){setTex((ti+1)%WAVE_TYPES.length);});
@@ -491,6 +529,8 @@ var TONE_KEYS={'1':['treble',1],'2':['treble',-1],'3':['pitch',1],'4':['pitch',-
 document.addEventListener('keydown',function(e){
   if(e.repeat||!ac||e.metaKey||e.ctrlKey||e.altKey)return;
   var k=e.key.toLowerCase();
+  if(k==='p'){setPaused(!paused);return;}
+  if(paused)return;
   if(e.code==='Space'){e.preventDefault();setMode(mode==='gen'?'synth':'gen');return;}
   if(e.code==='Tab'){e.preventDefault();setScale((si+1)%SCALES.length);return;}
   if(k==='t'){setTex((ti+1)%WAVE_TYPES.length);return;}
@@ -547,9 +587,15 @@ document.getElementById('sb').addEventListener('click',function(){
   document.getElementById('ov').classList.add('gone');
   var ui=document.getElementById('ui');ui.style.display='flex';requestAnimationFrame(function(){ui.classList.add('show');});
   document.getElementById('rb').style.display='block';
-  if('mediaSession' in navigator){try{navigator.mediaSession.metadata=new MediaMetadata({title:'Soundscape',artist:'generative ambient'});}catch(e){}}
+  document.getElementById('pp').style.display='flex';
+  if('mediaSession' in navigator){try{
+    navigator.mediaSession.metadata=new MediaMetadata({title:'Soundscape',artist:'generative ambient'});
+    navigator.mediaSession.setActionHandler('pause',function(){setPaused(true);});
+    navigator.mediaSession.setActionHandler('play',function(){setPaused(false);});
+    navigator.mediaSession.playbackState='playing';
+  }catch(e){}}
 });
-document.addEventListener('visibilitychange',function(){if(ac&&ac.state==='suspended'&&!document.hidden)ac.resume();});
+document.addEventListener('visibilitychange',function(){if(ac&&ac.state==='suspended'&&!document.hidden&&!paused)ac.resume();});
 
 /* ---------- visual ---------- */
 var AD=null;
