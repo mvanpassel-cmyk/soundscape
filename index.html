@@ -27,6 +27,8 @@ canvas{display:block;width:100%;height:100%;}
 #ov h1{font-size:10px;font-weight:400;letter-spacing:6px;color:var(--mute);text-transform:uppercase;}
 #sb{padding:18px 38px;background:var(--ink);color:var(--bg);border:none;font-family:inherit;font-size:13px;letter-spacing:4px;text-transform:uppercase;cursor:pointer;}
 #sb:hover{background:#000;}
+#ov p{max-width:34ch;margin:0;padding:0 18px;font-size:12px;line-height:1.6;color:var(--mute);text-align:center;letter-spacing:.3px;}
+#ov p kbd{font-family:inherit;border:1px solid var(--mute);border-radius:3px;padding:0 4px;font-size:11px;}
 .corner{position:absolute;font-size:8px;letter-spacing:2px;color:var(--faint);text-transform:uppercase;line-height:14px;}
 #ml{top:9px;left:11px;}
 #sc{top:9px;right:11px;text-align:right;}
@@ -78,7 +80,7 @@ input[type=range]::-moz-range-thumb{width:9px;height:14px;background:var(--ink);
 <body>
 <div id="wrap">
   <canvas id="c"></canvas>
-  <div id="ov"><h1>soundscape</h1><button id="sb">&#9654; start</button></div>
+  <div id="ov"><h1>soundscape</h1><button id="sb">&#9654; start</button><p>Slow, layered ambient that keeps evolving. Turn layers on and off with the buttons or the letter keys (<kbd>Q</kbd> <kbd>W</kbd> <kbd>E</kbd> …), shape the sound with the sliders, and leave it running.</p></div>
   <div class="corner" id="ml">gen</div>
   <div class="corner" id="sc"></div>
   <div class="corner" id="lay"></div>
