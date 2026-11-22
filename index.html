@@ -139,6 +139,7 @@ input[type=range]::-moz-range-thumb{width:9px;height:14px;background:var(--ink);
     <div class="btn" id="bTex">sine</div>
     <div class="btn" id="bChord">chord: off</div>
     <div class="btn" id="bHeart">heart: classic</div>
+    <div class="btn on" id="bSound">sound: rich</div>
   </div>
   <div id="hint">p=pause · space=mode · tab=scale · t=texture · c=chord · a–l=keys<br>q wind · w drops · e bells · r pulse · y grain · u heart · b heart tone · ● record</div>
 </div>
@@ -148,6 +149,8 @@ var AC=window.AudioContext||window.webkitAudioContext;
 var paused=false,outG,pauseTmr=null;
 var ac,masterGain,layerBus,reverbNode,reverbGain,delayNode,delayGain,dlyFb,eqBass,eqTreble,lp,wobDelay,wobLfoG,wobWet,an;
 var genPlaying=false,mode='gen',si=0,ti=0,chordOn=false,hti=0;
+// sound: 'rich' (breathing voices, natural reverb, light tape warmth) or 'classic' (the original engine)
+var richOn=true,rw={},tapeWet,tapeDry,noiseFloorG;
 var timers={};
 var tp={treble:0,pitch:0,strange:0,warmth:0,density:0};
 var keyNodes={};
@@ -179,12 +182,31 @@ function rnd(arr){return arr[Math.floor(Math.random()*arr.length)];}
 function gp(id){return parseFloat(document.getElementById(id).value);}
 function chaos(){return gp('sChaos');}
 
-function makeReverb(){
+var irClassic=null,irRich=null;
+function classicIR(){
+  if(irClassic)return irClassic;
   var secs=12,len=ac.sampleRate*secs;
   var buf=ac.createBuffer(2,len,ac.sampleRate);
   for(var c=0;c<2;c++){var d=buf.getChannelData(c);for(var i=0;i<len;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/len,2);}
-  var conv=ac.createConvolver();conv.buffer=buf;return conv;
+  return irClassic=buf;
 }
+// A more natural room: short pre-delay, early reflections, highs decaying faster than lows, decorrelated L/R.
+function richIR(){
+  if(irRich)return irRich;
+  var sr=ac.sampleRate,len=sr*9,buf=ac.createBuffer(2,len,sr),pre=Math.floor(0.028*sr),rt60=6.5;
+  for(var c=0;c<2;c++){
+    var d=buf.getChannelData(c);
+    for(var k=0;k<14;k++){var i0=pre+Math.floor(Math.random()*0.09*sr);d[i0]+=(Math.random()*2-1)*0.5*Math.pow(1-(i0-pre)/(0.1*sr),1.5);}
+    var st=0;
+    for(var i=pre;i<len;i++){
+      var tt=(i-pre)/sr,env=Math.pow(10,-3*tt/rt60)*Math.min(1,tt/0.06);
+      var cutoff=9000*Math.exp(-tt/1.6)+900,a=1-Math.exp(-2*Math.PI*cutoff/sr);
+      st+=a*((Math.random()*2-1)-st);d[i]+=st*env*1.6;
+    }
+  }
+  return irRich=buf;
+}
+function makeReverb(){var conv=ac.createConvolver();conv.buffer=richOn?richIR():classicIR();return conv;}
 var noiseBuf=null;
 function getNoise(){
   if(noiseBuf)return noiseBuf;
@@ -196,6 +218,12 @@ function buildPeriodic(){
   function pw(re){var real=new Float32Array(re.length),imag=new Float32Array(re.length);for(var i=0;i<re.length;i++)imag[i]=re[i];return ac.createPeriodicWave(real,imag);}
   periodic.glass=pw([0,1,0,0.32,0,0,0.14,0,0,0,0.06]);
   periodic.organ=pw([0,1,0.5,0.22,0.12,0.04,0.03]);
+  // rich sound: harmonically fuller waves that are tamed by a per-voice filter
+  var warm=[0],velvet=[0];
+  for(var n=1;n<=24;n++){warm.push(1/Math.pow(n,1.4));velvet.push((n%2?1:0.35)/Math.pow(n,1.35));}
+  rw.warm=pw(warm);rw.velvet=pw(velvet);
+  rw.air=pw([0,1,0.12,0.05,0.03]);   // shimmer: sine with a breath of overtones
+  rw.sub=pw([0,1,0.18,0.06]);        // sub with a little 2nd/3rd harmonic so it reads on small speakers
 }
 function setWave(o,w){
   if(periodic[w])o.setPeriodicWave(periodic[w]);else o.type=w||'sine';
@@ -232,7 +260,20 @@ function buildGraph(){
   delayNode.connect(dlyTone);dlyTone.connect(dlyFb);dlyFb.connect(delayNode);delayNode.connect(delayGain);
   var comp=ac.createDynamicsCompressor();comp.threshold.value=-14;comp.ratio.value=3;comp.attack.value=0.02;comp.release.value=0.4;
   an=ac.createAnalyser();an.fftSize=256;
-  masterGain.connect(eqBass);eqBass.connect(eqTreble);eqTreble.connect(eqMid);eqMid.connect(lp);lp.connect(wobIn);
+  // light tape warmth (rich sound only): soft saturation plus a barely audible noise floor
+  var shaper=ac.createWaveShaper(),curve=new Float32Array(4096),drive=1.4;
+  for(var ci=0;ci<4096;ci++){var x=ci/4095*2-1;curve[ci]=Math.tanh(x*drive)/Math.tanh(drive);}
+  shaper.curve=curve;shaper.oversample='4x';
+  var tapeIn=ac.createGain();tapeIn.gain.value=0.9;
+  var tapeTone=ac.createBiquadFilter();tapeTone.type='lowpass';tapeTone.frequency.value=11000;tapeTone.Q.value=0.5;
+  tapeWet=ac.createGain();tapeDry=ac.createGain();
+  masterGain.connect(tapeIn);tapeIn.connect(shaper);shaper.connect(tapeTone);tapeTone.connect(tapeWet);tapeWet.connect(eqBass);
+  masterGain.connect(tapeDry);tapeDry.connect(eqBass);
+  var nfs=ac.createBufferSource();nfs.buffer=getNoise();nfs.loop=true;
+  var nff=ac.createBiquadFilter();nff.type='lowpass';nff.frequency.value=5000;
+  noiseFloorG=ac.createGain();nfs.connect(nff);nff.connect(noiseFloorG);noiseFloorG.connect(eqBass);nfs.start();
+  applySound();
+  eqBass.connect(eqTreble);eqTreble.connect(eqMid);eqMid.connect(lp);lp.connect(wobIn);
   wobOut.connect(reverbNode);wobOut.connect(delayNode);wobOut.connect(comp);
   reverbNode.connect(reverbGain);reverbGain.connect(comp);
   delayGain.connect(comp);
@@ -241,8 +282,9 @@ function buildGraph(){
   an.connect(ac.destination);
 }
 
-function note(freq,dur,vol,wave,dest){
+function note(freq,dur,vol,wave,dest,layer){
   if(!ac)return;
+  if(richOn)return richNote(freq,dur,vol,wave,dest,layer);
   freq*=Math.pow(2,tp.pitch/12);
   // chaos: occasional octave leaps
   var ch=chaos();
@@ -274,9 +316,77 @@ function note(freq,dur,vol,wave,dest){
   lfo.start(now);lfo.stop(now+dur);
 }
 
-function playChord(baseFreq,dur,vol,wave){
+function playChord(baseFreq,dur,vol,wave,layer){
   var offsets=chordOn?rnd(CHORDS_OFFSETS):[1];
-  offsets.forEach(function(o){note(baseFreq*o,dur,vol*(1/offsets.length),wave);});
+  offsets.forEach(function(o){note(baseFreq*o,dur,vol*(1/offsets.length),wave,null,layer);});
+}
+
+/* ---------- rich voice ----------
+   Each note breathes: a fuller wave through its own lowpass that opens as the note swells, settles,
+   drifts slowly and closes in the release. The three detuned oscillators each drift in pitch on
+   their own (like analogue synths) and are spread across the stereo field. */
+var RICH_LAYER={
+  drone:  {bright:5.0,swell:2.4,q:1.0,drift:5,spread:0.55},
+  pad:    {bright:5.5,swell:2.5,q:1.2,drift:6,spread:0.55},
+  shimmer:{bright:7.0,swell:1.5,q:0.5,drift:4,spread:0.55},
+  sub:    {bright:5.0,swell:1.0,q:0.5,drift:2,spread:0.15}
+};
+function richWave(wave,layer){
+  if(layer==='shimmer')return rw.air;
+  if(layer==='sub')return rw.sub;
+  if(periodic[wave])return periodic[wave];          // glass / organ keep their own colour
+  return wave==='triangle'?rw.velvet:rw.warm;
+}
+function richNote(freq,dur,vol,wave,dest,layer){
+  freq*=Math.pow(2,tp.pitch/12);
+  var ch=chaos();
+  if(Math.random()<ch*0.12)freq*=rnd([0.5,2]);
+  var sp=RICH_LAYER[layer]||RICH_LAYER.drone,pw=richWave(wave,layer);
+  var now=ac.currentTime,atk=0.8+Math.random()*0.8,rel=5+Math.random()*4;
+  if(dur<atk+rel+0.5)dur=atk+rel+0.5;
+  var end=now+dur;
+  var g=ac.createGain();
+  g.gain.setValueAtTime(0.0001,now);g.gain.setTargetAtTime(vol,now,atk/2.2);
+  g.gain.setValueAtTime(vol,end-rel);g.gain.setTargetAtTime(0.0001,end-rel,rel/4.5);
+  var lfo=ac.createOscillator(),lfoG=ac.createGain();
+  lfo.frequency.value=0.04+Math.random()*0.06;lfoG.gain.value=vol*0.1;lfo.connect(lfoG);lfoG.connect(g.gain);lfo.start(now);lfo.stop(end);
+  var f=ac.createBiquadFilter();f.type='lowpass';f.Q.value=sp.q;
+  var base=Math.min(16000,freq*sp.bright),peak=Math.min(17000,base*sp.swell);
+  f.frequency.setValueAtTime(base*0.5,now);
+  f.frequency.exponentialRampToValueAtTime(peak,now+atk*1.6+0.4);
+  f.frequency.exponentialRampToValueAtTime(base,now+atk*1.6+3+Math.random()*3);
+  f.frequency.setValueAtTime(base,end-rel);f.frequency.exponentialRampToValueAtTime(Math.max(80,base*0.35),end);
+  var fl=ac.createOscillator(),flg=ac.createGain();
+  fl.frequency.value=0.05+Math.random()*0.08;flg.gain.value=base*0.25;fl.connect(flg);flg.connect(f.frequency);fl.start(now);fl.stop(end);
+  f.connect(g);g.connect(dest||masterGain);
+  var basePan=(Math.random()*2-1)*(0.25+ch*0.5),detune=(3+tp.strange*2+ch*4)*1.6;
+  [-1,0,1].forEach(function(side,i){
+    var o=ac.createOscillator();o.setPeriodicWave(pw);
+    o.frequency.value=freq;o.detune.value=side*detune+(Math.random()*2-1);
+    var dl=ac.createOscillator(),dlg=ac.createGain();
+    dl.frequency.value=0.07+Math.random()*0.15;dlg.gain.value=sp.drift*(0.6+Math.random()*0.8);
+    dl.connect(dlg);dlg.connect(o.detune);dl.start(now);dl.stop(end);
+    var og=ac.createGain();og.gain.value=i===1?0.5:0.36;
+    var pn=ac.createStereoPanner?ac.createStereoPanner():null;
+    o.connect(og);
+    if(pn){pn.pan.value=Math.max(-1,Math.min(1,basePan+side*sp.spread));og.connect(pn);pn.connect(f);}else og.connect(f);
+    o.start(now);o.stop(end);
+    o.onended=function(){try{o.disconnect();og.disconnect();if(pn)pn.disconnect();}catch(e){}};
+  });
+  setTimeout(function(){try{f.disconnect();g.disconnect();}catch(e){}},(dur+1)*1000);
+}
+function applySound(){
+  if(!ac||!tapeWet)return;
+  var now=ac.currentTime;
+  tapeWet.gain.setTargetAtTime(richOn?1.6:0,now,0.15);   // +4 dB so rich and classic play equally loud
+  tapeDry.gain.setTargetAtTime(richOn?0:1,now,0.15);
+  noiseFloorG.gain.setTargetAtTime(richOn?0.0025:0,now,0.3);
+  if(reverbNode)reverbNode.buffer=richOn?richIR():classicIR();
+}
+function setRich(v){
+  richOn=v;var b=document.getElementById('bSound');
+  b.textContent='sound: '+(v?'rich':'classic');b.classList.toggle('on',v);
+  applySound();save();
 }
 function getWave(){return WAVE_TYPES[ti];}
 function jit(){var c=chaos();return (0.7-c*0.3)+Math.random()*(0.5+c*0.8);}
@@ -289,10 +399,10 @@ function loop(name,fn,base,first){
 }
 
 /* ---------- classic layers ---------- */
-function drone(){var cnt=1+Math.max(0,Math.round(tp.density/2));for(var i=0;i<cnt;i++)playChord(rnd(SCALES[si].mid),14+Math.random()*8,0.13,getWave());}
-function shimmer(){if(Math.random()<0.85)playChord(rnd(SCALES[si].high),10+Math.random()*8,0.06,'sine');}
-function sub(){if(Math.random()<0.7)note(rnd(SCALES[si].low),18+Math.random()*10,0.11,'sine');}
-function pad(){if(Math.random()<0.75){var pool=SCALES[si].mid.concat(SCALES[si].high);playChord(rnd(pool),12+Math.random()*8,0.07,ti>=4?getWave():'triangle');}}
+function drone(){var cnt=1+Math.max(0,Math.round(tp.density/2));for(var i=0;i<cnt;i++)playChord(rnd(SCALES[si].mid),14+Math.random()*8,0.13,getWave(),'drone');}
+function shimmer(){if(Math.random()<0.85)playChord(rnd(SCALES[si].high),10+Math.random()*8,0.06,'sine','shimmer');}
+function sub(){if(Math.random()<0.7)note(rnd(SCALES[si].low),18+Math.random()*10,0.11,'sine',null,'sub');}
+function pad(){if(Math.random()<0.75){var pool=SCALES[si].mid.concat(SCALES[si].high);playChord(rnd(pool),12+Math.random()*8,0.07,ti>=4?getWave():'triangle','pad');}}
 
 /* ---------- new layers ---------- */
 // bells: soft FM bell from the scale
@@ -513,7 +623,7 @@ function setChord(v){chordOn=v;var b=document.getElementById('bChord');b.textCon
 /* ---------- settings memory (per browser, optional) ---------- */
 var SL=['sRev','sDly','sFb','sCut','sWob','sRate','sChaos','sVol'];
 function save(){
-  try{var o={tp:tp,L:L,si:si,ti:ti,chordOn:chordOn,hti:hti,s:{}};SL.forEach(function(id){o.s[id]=gp(id);});localStorage.setItem('soundscape.v2',JSON.stringify(o));}catch(e){}
+  try{var o={tp:tp,L:L,si:si,ti:ti,chordOn:chordOn,hti:hti,rich:richOn,s:{}};SL.forEach(function(id){o.s[id]=gp(id);});localStorage.setItem('soundscape.v2',JSON.stringify(o));}catch(e){}
 }
 function load(){
   try{
@@ -524,6 +634,7 @@ function load(){
     if(typeof o.si==='number'&&SCALES[o.si])si=o.si;
     if(typeof o.ti==='number'&&WAVE_TYPES[o.ti])ti=o.ti;
     chordOn=!!o.chordOn;
+    if(typeof o.rich==='boolean')richOn=o.rich;
     if(typeof o.hti==='number'&&HEART_TONES[o.hti])hti=o.hti;
   }catch(e){}
 }
@@ -533,6 +644,7 @@ function syncUI(){
   document.getElementById('bTex').textContent=WAVE_NAMES[ti];
   var b=document.getElementById('bChord');b.textContent='chord: '+(chordOn?'on':'off');b.classList.toggle('on',chordOn);
   document.getElementById('bHeart').textContent='heart: '+HEART_TONES[hti];
+  var bs=document.getElementById('bSound');bs.textContent='sound: '+(richOn?'rich':'classic');bs.classList.toggle('on',richOn);
   SL.forEach(showVal);updateLayerLabel();
 }
 function showVal(id){
@@ -563,6 +675,7 @@ document.getElementById('bMode').addEventListener('click',function(){setMode(mod
 document.getElementById('bScale').addEventListener('click',function(){setScale((si+1)%SCALES.length);});
 document.getElementById('bTex').addEventListener('click',function(){setTex((ti+1)%WAVE_TYPES.length);});
 document.getElementById('bChord').addEventListener('click',function(){setChord(!chordOn);});
+document.getElementById('bSound').addEventListener('click',function(){setRich(!richOn);});
 document.getElementById('bHeart').addEventListener('click',function(){setHeartTone((hti+1)%HEART_TONES.length);});
 SL.forEach(function(id){
   document.getElementById(id).addEventListener('input',function(e){
@@ -598,10 +711,21 @@ document.addEventListener('keydown',function(e){
   var now=ac.currentTime;
   var g=ac.createGain();
   g.gain.setValueAtTime(0.001,now);g.gain.linearRampToValueAtTime(0.18,now+0.4);
+  var into=g;
+  if(richOn){
+    // rich keys: fuller wave through a lowpass that blooms open, detuned voices spread in stereo
+    var kf=ac.createBiquadFilter();kf.type='lowpass';kf.Q.value=1;
+    kf.frequency.setValueAtTime(freq*2,now);kf.frequency.exponentialRampToValueAtTime(Math.min(16000,freq*9),now+0.6);
+    kf.frequency.exponentialRampToValueAtTime(Math.min(16000,freq*5),now+3);
+    kf.connect(g);into=kf;
+  }
   g.connect(masterGain);
-  var oscs=[-4,0,4].map(function(dt){
-    var o=ac.createOscillator();setWave(o,ti>=4?getWave():'triangle');
-    o.frequency.value=freq;o.detune.value=dt;o.connect(g);o.start(now);return o;
+  var oscs=[-4,0,4].map(function(dt,i){
+    var o=ac.createOscillator();
+    if(richOn)o.setPeriodicWave(ti>=4?periodic[getWave()]:rw.velvet);else setWave(o,ti>=4?getWave():'triangle');
+    o.frequency.value=freq;o.detune.value=richOn?dt*1.8:dt;
+    if(richOn&&ac.createStereoPanner){var pn=ac.createStereoPanner();pn.pan.value=(i-1)*0.5;o.connect(pn);pn.connect(into);}else o.connect(into);
+    o.start(now);return o;
   });
   keyNodes[k]={g:g,oscs:oscs};flash=Math.min(1,flash+0.4);
 });
