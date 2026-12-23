@@ -313,7 +313,17 @@ function buildGraph(){
   reverbNode.connect(reverbGain);reverbGain.connect(comp);
   delayGain.connect(comp);
   outG=ac.createGain();outG.gain.value=1;
-  comp.connect(outG);outG.connect(an);
+  // Speaker-safe output: leave headroom, drop rumble small speakers can't play, catch peaks before they clip.
+  var trim=ac.createGain();trim.gain.value=0.5;
+  var rumble=ac.createBiquadFilter();rumble.type='highpass';rumble.frequency.value=42;rumble.Q.value=0.7;
+  var boom=ac.createBiquadFilter();boom.type='lowshelf';boom.frequency.value=130;boom.gain.value=-2.5;
+  var lim=ac.createDynamicsCompressor();lim.threshold.value=-9;lim.knee.value=6;lim.ratio.value=20;lim.attack.value=0.003;lim.release.value=0.25;
+  var limTrim=ac.createGain();limTrim.gain.value=0.6;   // undo the compressor's built-in make-up gain
+  var safe=ac.createWaveShaper(),sc=new Float32Array(8193);
+  for(var si2=0;si2<8193;si2++){var sx=si2/4096-1,ax=Math.abs(sx);sc[si2]=(sx<0?-1:1)*(ax<0.7?ax:0.7+0.18*Math.tanh((ax-0.7)/0.18));}
+  safe.curve=sc;
+  comp.connect(trim);trim.connect(rumble);rumble.connect(boom);boom.connect(lim);lim.connect(limTrim);limTrim.connect(safe);safe.connect(outG);
+  outG.connect(an);
   an.connect(ac.destination);
 }
 
@@ -872,7 +882,8 @@ document.getElementById('rb').addEventListener('click',function(){
 
 document.getElementById('sb').addEventListener('click',function(){
   try{if(navigator.audioSession)navigator.audioSession.type='playback';}catch(e){}
-  ac=new AC();
+  // A roomy buffer: the small default one stutters over Bluetooth. Notes swell in slowly, so the extra delay goes unnoticed.
+  try{ac=new AC({latencyHint:0.2});}catch(e){ac=new AC();}
   var buf=ac.createBuffer(1,1,ac.sampleRate);
   var src=ac.createBufferSource();src.buffer=buf;src.connect(ac.destination);src.start(0);
   buildPeriodic();buildGraph();applyTone();startGen();
